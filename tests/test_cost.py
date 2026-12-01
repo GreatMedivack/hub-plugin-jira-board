@@ -197,6 +197,27 @@ class Sync(unittest.TestCase):
         self.assertEqual(sorted(again.records), [1, 2])
         self.assertGreater(again.state["cur"]["offset"], 0)
 
+    def test_second_pass_does_not_reread_archives(self):
+        arch = os.path.join(self.d, "journal-archive", "journal-1-2.jsonl")
+        write_journal(arch, [res(1, T0, "dev", text="DEV-1", usd=1)])
+        os.utime(arch, (T0 + 10, T0 + 10))
+        write_journal(self.cur, [res(3, T0 + 5, "dev", text="DEV-1", usd=2)])
+        read = []
+        real = cost.events
+
+        def spy(path, start, rx, add):
+            read.append((os.path.basename(path), start))
+            return real(path, start, rx, add)
+        cost.events = spy
+        self.addCleanup(setattr, cost, "events", real)
+        self.sync()
+        self.assertIn(("journal-1-2.jsonl", 0), read)
+        read.clear()
+        self.sync()
+        self.sync()
+        self.assertTrue(all(n == "journal.jsonl" and st > 0 for n, st in read), read)   # архив — ни разу, журнал — с места остановки
+        self.assertEqual(sorted(self.store.records), [1, 3])
+
     def test_old_archives_not_read_and_projects_change_resets(self):
         old = os.path.join(self.d, "journal-archive", "journal-1-2.jsonl")
         write_journal(old, [res(1, T0 - 90 * 86400, "dev", text="DEV-1")])
