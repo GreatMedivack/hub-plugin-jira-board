@@ -5,10 +5,15 @@ Atlassian (вход владельца, rovo.py), только поиском. �
 import json
 import os
 import re
+import sys
+import threading
 import time
 import urllib.request
 
 from core import catalog
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cost  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.environ.get("HUB_STATE_DIR") or open(os.path.join(catalog.config_dir(), "state-dir")).read().strip()
@@ -16,6 +21,8 @@ JOURNAL = os.path.join(STATE_DIR, "journal.jsonl")
 # индекс — вне папки плагина: хаб считает версию страницы по всем файлам расширения и перезагружает вкладку, когда она
 # меняется (владелец 06.10: «браузер постоянно моргает» — файлы плагина менялись каждые 20 с)
 INDEX = os.path.join(STATE_DIR, "jira-board", "index.json")
+COST_DIR = os.path.join(STATE_DIR, "jira-board", "cost")   # расход: тоже вне папки плагина
+COST_EVERY = 120
 OUT = os.path.join(HERE, "web", "data.json")
 EVERY, JIRA_EVERY = 20, 300
 # не упоминание задачи: служебное ядра и вывод команд (там номера бывают случайно — grep, отчёты, списки)
@@ -160,7 +167,45 @@ def cloud_id(url):
         return None
 
 
+COST = {"res": None, "err": None}   # итог последнего прохода расхода; пишет поток cost_loop, читает main
+
+
+def cost_loop():
+    """Расход по задачам — отдельным потоком: первый проход (архивы ядра, 30 дней журнала) идёт минуты и не должен задерживать
+    доску. Любой сбой (нет core.usage, формат ядра другой) — одна строка в лог, плагин работает как раньше, без $."""
+    store, usage, last = cost.Store(COST_DIR), None, None
+    while True:
+        try:
+            projects = list((catalog.load_config(STATE_DIR).get("jira") or {}).get("projects") or [])
+            if projects:
+                if usage is None:
+                    usage, why = cost.load_usage(STATE_DIR)
+                    if usage is None:
+                        raise RuntimeError(why)
+                COST["res"], COST["err"], last = cost.run(store, STATE_DIR, key_re(projects), projects, usage), None, None
+        except Exception as e:  # noqa: BLE001
+            COST["res"], COST["err"] = None, f"расход недоступен: {str(e)[:120] or e.__class__.__name__}"
+            if COST["err"] != last:
+                print("jira-board:", COST["err"], file=sys.stderr, flush=True)
+            last = COST["err"]
+        time.sleep(COST_EVERY)
+
+
+def with_cost(keys, moved):
+    """Расход в записи ключей для вида: по номеру и по тому, куда задача переехала."""
+    res = COST["res"]
+    if not res:
+        return keys, None
+    by = res["by_key"]
+    out = {}
+    for k, v in keys.items():
+        c = cost.merge(by.get(k), by.get(moved.get(k)) if moved.get(k) not in (None, k) else None)
+        out[k] = {**v, "cost": c} if c else v
+    return out, {"since": res["since"], "total": res["total"], "attributed": res["attributed"]}
+
+
 def main():
+    threading.Thread(target=cost_loop, daemon=True, name="jira-board-cost").start()
     idx, issues, jira_at, err = load_index(), {}, 0, None
     try:
         with open(OUT) as f:
@@ -182,8 +227,10 @@ def main():
             jira_at = time.time()
             if got is not None:
                 issues = got
-        write(OUT, {"generated": time.time(), "url": url, "jira_at": jira_at, "jira_error": err,
-                    **only_mine(issues, idx["keys"])}, fixed=True)
+        board = only_mine(issues, idx["keys"])
+        board["keys"], info = with_cost(board["keys"], idx.get("moved") or {})
+        write(OUT, {"generated": time.time(), "url": url, "jira_at": jira_at, "jira_error": err, "cost_info": info,
+                    **board}, fixed=True)
         time.sleep(EVERY)
 
 
