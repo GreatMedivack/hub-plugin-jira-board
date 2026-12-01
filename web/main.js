@@ -97,6 +97,60 @@ function askButton(hub, key, snap) {
   return b;
 }
 
+// расход по задаче: значок «$» в строке и окошко с подробностями. Окошко живёт в body и состояние — вне DOM (draw() пересоздаёт строки)
+let costOpen = null, costPop = null;
+const usd = (v) => (v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
+const tok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} млрд` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} млн` : n >= 1e3 ? `${Math.round(n / 1e3)} тыс.` : String(n));
+function costClose() { costOpen = null; costPop?.remove(); costPop = null; }
+function costPlace() {
+  if (!costPop) return;
+  const b = document.querySelector(`.jb-cost[data-key="${CSS.escape(costOpen)}"]`);
+  if (!b) { costClose(); return; }
+  const r = b.getBoundingClientRect(), w = costPop.offsetWidth, h = costPop.offsetHeight;
+  const left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8));
+  const top = r.bottom + 6 + h > innerHeight - 8 && r.top - 6 - h > 8 ? r.top - 6 - h : r.bottom + 6;
+  costPop.style.left = `${left}px`; costPop.style.top = `${Math.max(8, top)}px`;
+}
+function costShow(hub, key) {
+  const c = data?.keys?.[key]?.cost;
+  if (!c) { costClose(); return; }
+  costPop?.remove();
+  costOpen = key;
+  const p = costPop = hub.el("div", "jb-pop");
+  p.setAttribute("role", "dialog");
+  p.setAttribute("aria-label", `Расход по ${key}`);
+  p.append(hub.el("div", "jb-pop-head", `${key} · $${usd(c.usd)}`));
+  p.append(hub.el("div", "jb-pop-note", "по ценам API, не счёт подписки"));
+  p.append(hub.el("div", "jb-pop-line", `токены: ${tok(c.tin)} in · ${tok(c.tout)} out`));
+  p.append(hub.el("div", "jb-pop-note", "in включает чтение кэша"));
+  if (c.est > 0) p.append(hub.el("div", "jb-pop-line", `≈оценка: ${Math.round((c.est / c.usd) * 100)}% суммы`));
+  if (c.est > 0) p.append(hub.el("div", "jb-pop-note", "ходы без явной ссылки на задачу, отнесённые по последним 6 ч"));
+  if (c.sessions?.length) {
+    const t = hub.el("div", "jb-pop-top");
+    t.append(hub.el("div", "jb-pop-note", "больше всего потратили"));
+    for (const [n, u, i, o] of c.sessions) t.append(hub.el("div", "jb-pop-ses", `${n} — $${usd(u)} · ${tok(i)} / ${tok(o)}`));
+    p.append(t);
+  }
+  p.append(hub.el("div", "jb-pop-note", `учтено с ${new Date((cost_since() || 0) * 1000).toLocaleDateString("ru")}`));
+  document.body.append(p);
+  costPlace();
+}
+const cost_since = () => data?.cost_info?.since;
+document.addEventListener("click", (e) => { if (costPop && !costPop.contains(e.target) && !e.target.closest?.(".jb-cost")) costClose(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") costClose(); });
+addEventListener("resize", () => costPlace());
+
+function costButton(hub, key, rec) {
+  const c = rec.cost;
+  if (!c || !(c.usd > 0)) return null;
+  const b = hub.el("button", "jb-chip jb-cost", `$${usd(c.usd)}`);
+  b.type = "button"; b.dataset.key = key;
+  b.title = `расход: $${usd(c.usd)} по ценам API (не счёт подписки). Нажмите — подробности`;
+  b.setAttribute("aria-label", `Расход по ${key}: $${usd(c.usd)}`);
+  b.addEventListener("click", () => { if (costOpen === key) costClose(); else costShow(hub, key); });
+  return b;
+}
+
 function row(hub, key, rec, snap) {
   const is = data.issues[key] || {};
   const [hs, hl, to] = hubState(key, rec, snap, is.category);
@@ -132,7 +186,10 @@ function row(hub, key, rec, snap) {
   }
   const meta = hub.el("div", "jb-meta", [is.assignee && `в Jira: ${is.assignee}`, ago(rec.last)].filter(Boolean).join(" · "));
   const pills = hub.el("div", "jb-pills");
-  pills.append(st, hc, askButton(hub, is.moved_to || key, snap));
+  pills.append(st, hc);
+  const cb = costButton(hub, key, rec);
+  if (cb) pills.append(cb);
+  pills.append(askButton(hub, is.moved_to || key, snap));
   tr.append(a, sum, pills, who, meta);
   return { node: tr, hs, cat: is.category || "", inJira: !!data.issues[key], last: rec.last };
 }
@@ -184,12 +241,13 @@ export default function register(hub) {
     count.textContent = `${rows.length} задач`;
     list.replaceChildren(...rows.map(([, r]) => r.node));
     if (!rows.length) list.append(hub.el("p", "hint", "Здесь пусто."));
+    if (costOpen) costPlace();
   };
   hub.addView({
     id: "jira", title: "Задачи Jira", subtitle: "что в работе у агентов", icon: "board",
     render(r, s) { root = r; snap = s; draw(); },
     show() { load(hub); timer = setInterval(() => load(hub), 30000); },
-    hide() { clearInterval(timer); },
+    hide() { clearInterval(timer); costClose(); },
   });
   load(hub);
 }

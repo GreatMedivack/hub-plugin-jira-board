@@ -48,6 +48,15 @@
 .jb-ask:disabled { cursor: default; }
 .jb-ask.sent { --c: var(--success); border-color: var(--success); }
 .jb-ask.fail { --c: var(--destructive, #c33); border-color: var(--destructive, #c33); }
+.jb-cost { cursor: pointer; --c: var(--foreground); background: transparent; border-color: var(--border); font-variant-numeric: tabular-nums; }
+.jb-cost:hover, .jb-cost:focus-visible { border-color: var(--input); background: color-mix(in srgb, var(--c) 8%, transparent); }
+.jb-pop { position: fixed; z-index: 60; width: min(340px, calc(100vw - 16px)); box-sizing: border-box; padding: var(--space-3); display: grid; gap: 4px;
+  background: var(--card); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.28); font-size: var(--text-sm, 13px); }
+.jb-pop-head { font-weight: 600; font-variant-numeric: tabular-nums; }
+.jb-pop-note { color: var(--muted-foreground); font-size: var(--text-xs); }
+.jb-pop-top { display: grid; gap: 2px; margin-top: 4px; }
+.jb-pop-ses { font-size: var(--text-xs); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .jb-list { grid-template-columns: minmax(0, 1fr); }
   .jb-row > * { grid-column: 1; grid-row: auto; }
