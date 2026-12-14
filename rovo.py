@@ -1,13 +1,19 @@
 """Jira через подключение хаба к Atlassian (Rovo MCP): сервер берётся из каталога хаба (hub.json → mcp: тот, что
 ходит на mcp.atlassian.com), вход — тот же, что у сессий (mcp-remote хранит его в ~/.mcp-auth), свой токен не нужен.
 Только чтение: поиск задач по JQL и чтение задачи."""
+import glob
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import threading
 import queue
+import shutil
+import time
 
+# свой process group (POSIX) или своя группа процессов (Windows)
+GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
 MCP = ["npx", "-y", "mcp-remote", "https://mcp.atlassian.com/v1/mcp"]   # нет в каталоге — как в README Atlassian
 
 
@@ -20,13 +26,31 @@ def server(cfg):
     return MCP, {}
 
 
+def logged_in(cmd, env):
+    """Есть ли у mcp-remote сохранённый вход для этого сервера: <MCP_REMOTE_CONFIG_DIR | ~/.mcp-auth>/mcp-remote-*/
+    <md5(адрес)>_tokens.json. Без входа mcp-remote сам открывает владельцу браузер — при каждом старте плагина и раз в
+    JIRA_EVERY; доска фоновая, звать владельца ей нельзя. Не mcp-remote — не наше дело, считаем, что вход есть."""
+    if not any("mcp-remote" in str(a) for a in cmd):
+        return True
+    url = next((str(a) for a in cmd if str(a).startswith("https://")), None)
+    if not url:
+        return True
+    base = env.get("MCP_REMOTE_CONFIG_DIR") or os.environ.get("MCP_REMOTE_CONFIG_DIR") or \
+        os.path.join(os.path.expanduser("~"), ".mcp-auth")
+    key = hashlib.md5(url.encode()).hexdigest()
+    return bool(glob.glob(os.path.join(base, "mcp-remote-*", key + "_tokens.json")))
+
+
 class Rovo:
     def __init__(self, cfg, timeout=60):
         cmd, env = server(cfg)
+        if not logged_in(cmd, env):
+            raise RuntimeError("нет входа mcp-remote в Atlassian — войти: npx -y mcp-remote https://mcp.atlassian.com/v1/mcp")
+        cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]   # Windows: npx — это npx.cmd, без пути Popen его не находит
         # свой process group: npx поднимает mcp-remote отдельным процессом (node) — закрыть надо всю группу, иначе он
         # переживает закрытие npx и остаётся сиротой
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  text=True, env={**os.environ, **env}, start_new_session=True)
+                                  text=True, env={**os.environ, **env}, **GROUP)
         self.q, self.n, self.timeout = queue.Queue(), 0, timeout
         threading.Thread(target=self._read, daemon=True).start()
         self.call_raw("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -47,8 +71,10 @@ class Rovo:
     def call_raw(self, method, params):
         self.n += 1
         self._send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        # срок на весь вызов, не на строку: mcp-remote, ждущий входа, пишет своё — и q.get с таймаутом на строку висел часами
+        end = time.monotonic() + self.timeout
         while True:
-            msg = self.q.get(timeout=self.timeout)
+            msg = self.q.get(timeout=max(0.1, end - time.monotonic()))
             if msg.get("id") == self.n:
                 if "error" in msg:
                     raise RuntimeError(msg["error"].get("message", "ошибка MCP")[:200])
@@ -63,7 +89,10 @@ class Rovo:
 
     def close(self):
         try:
-            os.killpg(self.p.pid, signal.SIGKILL)
+            if os.name == "nt":   # npx.cmd → node → mcp-remote: закрыть всё дерево
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.p.pid)], capture_output=True)
+            else:
+                os.killpg(self.p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:

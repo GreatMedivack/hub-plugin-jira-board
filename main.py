@@ -2,6 +2,7 @@
 поручения, и раз в несколько минут спрашивает у Jira статус, заголовок и исполнителя — через подключение хаба к
 Atlassian (вход владельца, rovo.py), только поиском. Итог — web/data.json для вида; Jira недоступна — вид на данных хаба.
 """
+import datetime
 import json
 import os
 import re
@@ -102,6 +103,13 @@ def scan(idx, rx):
     idx["sessions"] = sorted(sessions)
 
 
+def updated(it):
+    try:
+        return datetime.datetime.fromisoformat(it["fields"]["updated"]).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return time.time()
+
+
 def issue(it):
     f = it.get("fields") or {}
     st = f.get("status") or {}
@@ -110,15 +118,23 @@ def issue(it):
             "assignee": (f.get("assignee") or {}).get("displayName") or "", "type": (f.get("issuetype") or {}).get("name") or ""}
 
 
-def jira(keys, cloud, moved, cfg):
+def jira(keys, cloud, moved, cfg, seed=None):
     """Статус, заголовок, исполнитель — через подключение хаба к Atlassian (rovo.py), только чтение: поиск по JQL.
     Задача, переехавшая в другой проект, по старому номеру в поиске не находится — её читаем по номеру (getJiraIssue)
-    и запоминаем новый номер в moved."""
+    и запоминаем новый номер в moved. seed — {ключ: запись индекса} и `jira.open_mine`: открытые задачи владельца в проектах
+    плагина добавляются на доску и без упоминаний в журнале (хаб без истории работы с Jira — например, новая машина)."""
     from rovo import Rovo
     fields = ["summary", "status", "assignee", "issuetype"]
     out, r = {}, None
     try:
         r = Rovo(cfg)
+        if seed is not None:
+            projects = ",".join(f'"{p}"' for p in (cfg.get("jira") or {}).get("projects") or [])
+            res = r.tool("searchJiraIssuesUsingJql", {"cloudId": cloud, "maxResults": 100, "fields": fields + ["updated"],
+                                                      "jql": f"project in ({projects}) AND assignee = currentUser() AND statusCategory != Done"})
+            for it in res.get("issues") or []:
+                seed.setdefault(it["key"], {"first": updated(it), "last": updated(it), "sessions": {}, "tasks": {}})
+            keys = sorted({*keys, *seed})
         want = sorted({moved.get(k) or k for k in keys})
         for i in range(0, len(want), 100):
             res = r.tool("searchJiraIssuesUsingJql", {"cloudId": cloud, "jql": "key in (%s)" % ",".join(want[i:i + 100]),
@@ -161,10 +177,13 @@ def only_mine(issues, keys):
 
 
 def cloud_id(url):
-    try:
-        return json.load(urllib.request.urlopen(url + "/_edge/tenant_info", timeout=20))["cloudId"]
-    except (OSError, ValueError, KeyError):
-        return None
+    """cloudId сайта; системный прокси (корпоративный) бывает закрыт для Atlassian — тогда напрямую."""
+    for opener in (urllib.request.build_opener(), urllib.request.build_opener(urllib.request.ProxyHandler({}))):
+        try:
+            return json.load(opener.open(url + "/_edge/tenant_info", timeout=20))["cloudId"]
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
 
 
 COST = {"res": None, "err": None}   # итог последнего прохода расхода; пишет поток cost_loop, читает main
@@ -219,10 +238,11 @@ def main():
         if projects:
             scan(idx, key_re(projects))
             write(INDEX, idx)
-        if url and idx["keys"] and time.time() - jira_at > JIRA_EVERY:
+        open_mine = bool(cfg.get("open_mine")) and bool(projects)
+        if url and (idx["keys"] or open_mine) and time.time() - jira_at > JIRA_EVERY:
             cloud = cloud_id(url)
-            got, err = jira(sorted(idx["keys"]), cloud, idx.setdefault("moved", {}), full) if cloud else \
-                (None, "не узнать cloudId сайта Jira")
+            got, err = jira(sorted(idx["keys"]), cloud, idx.setdefault("moved", {}), full, idx["keys"] if open_mine else None) \
+                if cloud else (None, "не узнать cloudId сайта Jira")
             write(INDEX, idx)
             jira_at = time.time()
             if got is not None:
